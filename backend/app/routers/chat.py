@@ -18,6 +18,7 @@ from backend.app.schemas import (
 )
 from backend.app.rag_engine import RAGEngine
 
+# Every endpoint in this file starts with /api/chat.
 router = APIRouter(prefix="/chat", tags=["Career Coach Chat"])
 
 HISTORY_MESSAGES = 20          # earlier messages sent to the coach with each new one
@@ -47,6 +48,7 @@ def _shorten(text: str, limit: int) -> str:
     return text[:head].rstrip() + " [...] " + text[-(limit - head):].lstrip()
 
 
+# POST /api/chat: the student sends a question and gets the coach's answer.
 @router.post("", response_model=ChatQueryResponse)
 def chat_with_coach(
     payload: ChatQueryRequest,
@@ -61,6 +63,7 @@ def chat_with_coach(
     # 2. Resolve or create chat session
     session = None
     if payload.session_id:
+        # Only the student's own chats can be continued (filtered by user_id).
         session = db.query(ChatSession).filter(
             ChatSession.session_id == payload.session_id,
             ChatSession.user_id == student.user_id,
@@ -80,6 +83,7 @@ def chat_with_coach(
         new_session_id = None
 
     if not session:
+        # First message in a new chat: create the chat and use the question as its title.
         session = ChatSession(
             session_id=new_session_id or str(uuid.uuid4()),
             user_id=student.user_id,
@@ -90,6 +94,7 @@ def chat_with_coach(
         db.refresh(session)
 
     # Include recent turns so follow-up questions can build on the conversation.
+    # The last 20 messages, used so the coach understands follow-ups.
     recent_messages = (
         db.query(Message)
         .filter(Message.session_id == session.session_id)
@@ -98,6 +103,7 @@ def chat_with_coach(
         .all()
     )
     ordered = list(reversed(recent_messages))
+    # Turn them into the simple role/text list the RAG engine expects.
     conversation_history = [
         {
             "role": "student" if item.sender_type == "user" else "coach",
@@ -107,6 +113,7 @@ def chat_with_coach(
     ]
 
     # 3. Save student's question to database
+    # Save the student's question.
     user_msg = Message(
         message_id=str(uuid.uuid4()),
         session_id=session.session_id,
@@ -119,6 +126,7 @@ def chat_with_coach(
 
     # Add current database resources to trained-index results so resources an
     # administrator adds later are available without rebuilding embeddings.
+    # A quick keyword match against the guides in the database (including guides the admin edited).
     terms = {term.lower().strip(".,?!") for term in query_text.split() if len(term) > 3}
     resources = db.query(CareerResource).all()
     ranked = sorted(
@@ -135,6 +143,7 @@ def chat_with_coach(
     # 4. Run through fine-tuned RAG engine
     try:
         rag = RAGEngine.get_instance()
+        # The RAG engine: retrieve passages, then ask Gemini (rag_engine.py).
         rag_result = rag.generate_response(
             query=query_text,
             student_name=student.full_name,
@@ -172,6 +181,7 @@ def chat_with_coach(
             )
 
     # 5. Save assistant's reply to database
+    # Save the coach's answer together with its source titles.
     assistant_msg = Message(
         message_id=str(uuid.uuid4()),
         session_id=session.session_id,
@@ -185,6 +195,7 @@ def chat_with_coach(
         with _stop_lock:
             _remember(_finished_requests, request_id, assistant_msg.message_id)
 
+    # Send the answer and its sources back to the app.
     return ChatQueryResponse(
         session_id=session.session_id,
         response=rag_result["response"],
@@ -198,6 +209,7 @@ class StopRequest(BaseModel):
     request_id: str = Field(min_length=8, max_length=64)
 
 
+# POST /api/chat/stop: the student tapped stop while the answer was being written.
 @router.post("/stop")
 def stop_reply(
     payload: StopRequest,
@@ -223,12 +235,14 @@ def stop_reply(
     return {"stopped": True}
 
 
+# GET /api/chat/sessions: the student's chat list.
 @router.get("/sessions", response_model=List[ChatSessionResponse])
 def list_chat_sessions(
     student: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """List the student's past conversations, newest first."""
+    # Only this student's chats, newest first.
     sessions = db.query(ChatSession).filter(ChatSession.user_id == student.user_id).order_by(ChatSession.started_at.desc()).all()
 
     result = []
@@ -245,6 +259,7 @@ def list_chat_sessions(
     return result
 
 
+# DELETE /api/chat/sessions/{id}: the student deletes a chat.
 @router.delete("/sessions/{session_id}", status_code=204)
 def delete_chat_session(
     session_id: str,
@@ -258,11 +273,13 @@ def delete_chat_session(
     ).first()
     if not session:
         raise HTTPException(status_code=404, detail="Chat session not found.")
+    # Delete its messages first, then the chat itself.
     db.query(Message).filter(Message.session_id == session_id).delete(synchronize_session=False)
     db.delete(session)
     db.commit()
 
 
+# GET /api/chat/sessions/{id}/messages: reopen a past chat.
 @router.get("/sessions/{session_id}/messages", response_model=List[MessageResponse])
 def get_session_messages(
     session_id: str,
@@ -283,6 +300,7 @@ def get_session_messages(
         srcs = []
         if m.sources:
             try:
+                # Sources are stored as JSON text, so turn them back into a list.
                 srcs = json.loads(m.sources)
             except Exception:
                 srcs = []

@@ -21,6 +21,7 @@ MAX_CANDIDATE_TURNS = 30  # hard stop so a session can never run forever
 
 class InterviewStart(BaseModel):
     """Body for starting a mock interview (role and type)."""
+    # Pydantic checks the request before our code runs, e.g. 3 to 10 questions only.
     career_id: str = Field(min_length=1, max_length=20)
     opportunity_type: Optional[str] = Field(default=None, max_length=40)
     question_count: int = Field(default=6, ge=3, le=10)
@@ -78,15 +79,18 @@ def _own_interview(interview_id: str, user: User, db: Session) -> MockInterview:
     return record
 
 
+# POST /api/interviews: start a mock interview.
 @router.post("", response_model=InterviewState, status_code=201)
 def start_interview(payload: InterviewStart, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Start a new mock interview and return the first question."""
+    # Clean up the inputs and reject an unknown opportunity type.
     career_id = payload.career_id.strip().upper()
     opportunity = (payload.opportunity_type or "").strip().lower() or None
     if opportunity and opportunity not in OPPORTUNITY_TYPES:
         raise HTTPException(status_code=422,
                             detail="opportunity_type must be one of: " + ", ".join(sorted(OPPORTUNITY_TYPES)))
     try:
+        # The career catalogue and its interview question bank (interview_questions.csv).
         catalogue = career_catalogue.load_catalogue()
     except career_catalogue.CatalogueUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -95,9 +99,12 @@ def start_interview(payload: InterviewStart, user: User = Depends(get_current_us
     if career is None or not questions:
         raise HTTPException(status_code=404, detail="Career not found.")
 
+    # Pick a mixed set of questions for this career from the bank.
     plan = interview_engine.plan_interview(questions, career_id, payload.question_count, opportunity,
                                            seed=secrets.randbits(32))
+    # The greeting plus the first question.
     opening = interview_engine.opening_turn(career["role_title"], opportunity, plan)
+    # Save the interview so it survives app restarts.
     record = MockInterview(
         user_id=user.user_id, career_id=career_id, role_title=career["role_title"],
         opportunity_type=opportunity, status="in_progress", plan_json=json.dumps(plan),
@@ -111,6 +118,7 @@ def start_interview(payload: InterviewStart, user: User = Depends(get_current_us
     return _state(record, interviewer_message=opening)
 
 
+# GET /api/interviews: the student's past interviews (latest 50).
 @router.get("")
 def list_interviews(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """List the student's past interviews."""
@@ -124,17 +132,20 @@ def list_interviews(user: User = Depends(get_current_user), db: Session = Depend
     ]
 
 
+# GET /api/interviews/{id}: one interview with its full transcript.
 @router.get("/{interview_id}", response_model=InterviewState)
 def get_interview(interview_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Return one interview with its transcript."""
     return _state(_own_interview(interview_id, user, db))
 
 
+# POST /api/interviews/{id}/answer: send an answer, get the next question.
 @router.post("/{interview_id}/answer", response_model=InterviewState)
 def answer_question(interview_id: str, payload: InterviewAnswer, user: User = Depends(get_current_user),
                     db: Session = Depends(get_db)):
     """Save the answer and get the next question, or the feedback once it is done."""
     record = _own_interview(interview_id, user, db)
+    # A finished interview can't take more answers.
     if record.status != "in_progress":
         raise HTTPException(status_code=409, detail="This interview has ended. Start a new one to keep practising.")
     answer = payload.answer.strip()
@@ -143,18 +154,22 @@ def answer_question(interview_id: str, payload: InterviewAnswer, user: User = De
 
     plan = json.loads(record.plan_json)
     transcript = json.loads(record.transcript_json)
+    # Add the student's answer to the transcript.
     transcript.append({"speaker": "candidate", "kind": "answer", "text": answer,
                        "question_index": record.current_index})
     candidate_turns = sum(turn["speaker"] == "candidate" for turn in transcript)
+    # Safety limit so one interview can't go on forever.
     if candidate_turns >= MAX_CANDIDATE_TURNS:
         turn = {"text": "We have run out of time for this practice session. Thank you. You can now ask for feedback.",
                 "kind": "closing", "current_index": record.current_index,
                 "follow_ups_used": record.follow_ups_used, "finished": True}
     else:
+        # Ask interview_engine.py for the next move: a follow-up, the next question or the closing.
         turn = interview_engine.next_turn(record.role_title, record.opportunity_type, plan, transcript,
                                           record.current_index, record.follow_ups_used, answer)
     transcript.append({"speaker": "interviewer", "kind": turn["kind"], "text": turn["text"],
                        "question_index": turn["current_index"]})
+    # Save the updated transcript and position.
     record.transcript_json = json.dumps(transcript)
     record.current_index = turn["current_index"]
     record.follow_ups_used = turn["follow_ups_used"]
@@ -166,6 +181,7 @@ def answer_question(interview_id: str, payload: InterviewAnswer, user: User = De
     return _state(record, interviewer_message=turn["text"], include_transcript=False)
 
 
+# POST /api/interviews/{id}/finish: end the interview and get feedback.
 @router.post("/{interview_id}/finish", response_model=InterviewState)
 def finish_interview(interview_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """End the interview (early if needed) and return feedback. Feedback is generated once and then reused."""
@@ -173,6 +189,7 @@ def finish_interview(interview_id: str, user: User = Depends(get_current_user), 
     if record.status == "in_progress":
         record.status = "completed"
         record.completed_at = datetime.utcnow()
+    # Feedback is written once (Gemini, or the built-in checklist) and saved, so reopening it is instant.
     if not record.feedback_text:
         feedback = interview_engine.build_feedback(record.role_title, record.opportunity_type,
                                                    json.loads(record.plan_json), json.loads(record.transcript_json))

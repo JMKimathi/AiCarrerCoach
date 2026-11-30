@@ -50,9 +50,16 @@ data class NetworkChatResponse(
     val stopped: Boolean = false
 )
 
+// Every call below follows the same pattern:
+// 1. open an HTTP connection to the backend URL,
+// 2. attach the login token in the Authorization header,
+// 3. send the request body as JSON,
+// 4. read the JSON reply and turn it into Kotlin data classes.
+// Network work runs on Dispatchers.IO so the screen never freezes.
 /** All the calls to the backend live here. Each one runs off the main thread and returns a Result. */
 object ApiClient {
     // Confirmed laptop address on the current home Wi-Fi. The hotspot address is saved from the settings screen.
+    // The backend's address on the local network (the computer running FastAPI).
     private const val DEFAULT_BASE_URL = "http://192.168.100.3:8000/api"
     private const val PREFS_NAME = "backend_connection"
     private const val ENDPOINTS_KEY = "saved_endpoints"
@@ -313,23 +320,30 @@ object ApiClient {
         course: String = "", careerGoal: String = ""
     ): CareerAssessmentResult? = withContext(Dispatchers.IO) {
         try {
+            // POST /api/career/assess on the backend.
             val conn = (endpointUrl("/career/assess").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
+                // Give up connecting after 5 seconds; wait up to 45 seconds for the result.
                 connectTimeout = 5000
                 readTimeout = 45000  // the first assessment after a fresh install may train the recommender
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
+                // The login token proves who the student is.
                 setRequestProperty("Authorization", "Bearer $token")
             }
+            // The student's answers as JSON, matching CareerAssessmentRequest on the backend.
             val body = JSONObject()
                 .put("course", course)
                 .put("career_goal", careerGoal)
                 .put("skills", JSONArray(skills))
                 .put("interests", JSONArray(interests))
                 .put("preferred_activities", JSONArray(activities))
+            // Send the body.
             OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+            // Anything other than a 2xx status means it failed; the screen shows an error.
             if (conn.responseCode !in 200..299) return@withContext null
             val json = JSONObject(BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() })
+            // The two broad career areas.
             val matches = json.getJSONArray("recommendations")
             val results = buildList {
                 for (i in 0 until matches.length()) {
@@ -350,6 +364,7 @@ object ApiClient {
                     ))
                 }
             }
+            // The five specific careers from the fine-tuned matcher, each with its reasons.
             val careerMatches = json.optJSONArray("career_matches") ?: JSONArray()
             val ranked = (0 until careerMatches.length()).map { i ->
                 val item = careerMatches.getJSONObject(i)
@@ -896,11 +911,12 @@ object ApiClient {
         query: String, token: String, sessionId: String? = null, requestId: String? = null
     ): NetworkChatResponse? = withContext(Dispatchers.IO) {
         try {
+            // POST /api/chat on the backend.
             val url = endpointUrl("/chat")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 8000
-                // Gemini may retry a temporarily overloaded model before using the fallback model.
+                // The backend may try two Gemini models (20 seconds each) before falling back, so allow extra time.
                 readTimeout = 90000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
@@ -908,6 +924,7 @@ object ApiClient {
                 setRequestProperty("Authorization", "Bearer $token")
             }
 
+            // The question, plus the chat ID when continuing an existing conversation.
             val body = JSONObject().apply {
                 put("query", query)
                 if (!sessionId.isNullOrBlank()) {
@@ -923,10 +940,12 @@ object ApiClient {
                 writer.flush()
             }
 
+            // 200-299 means success.
             val statusCode = conn.responseCode
             if (statusCode in 200..299) {
                 val responseText = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
                 val json = JSONObject(responseText)
+                // The coach's answer text and the source titles shown under it.
                 val resp = json.optString("response", "")
                 val sessId = json.optString("session_id", "")
                 val sourcesArray = json.optJSONArray("sources") ?: JSONArray()
